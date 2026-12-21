@@ -176,24 +176,6 @@ sudo_ldap_innetgr_base(LDAP *ld, const char *base,
 	    DPRINTF2("%s: netgroup already searched", netgr);
 	    goto done;
 	}
-	ns->depth = depth;
-    } else {
-	const size_t len = strlen(netgr);
-	char *cp;
-
-	if ((ns = malloc(sizeof(*ns) + len + 1)) == NULL) {
-	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	    goto done;
-	}
-	cp = (char *)(ns + 1);
-	memcpy(cp, netgr, len + 1);
-	ns->name = cp;
-	ns->depth = depth;
-	if (rbinsert(seen, ns, NULL) != 0) {
-	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	    free(ns);
-	    goto done;
-	}
     }
 
     /* Escape the netgroup name per RFC 4515. */
@@ -215,6 +197,29 @@ sudo_ldap_innetgr_base(LDAP *ld, const char *base,
     if (rc != LDAP_SUCCESS) {
 	DPRINTF1("ldap netgroup search failed: %s", ldap_err2string(rc));
 	goto done;
+    }
+
+    /* Remember the netgroup before looking at its nested netgroups. */
+    if (node != NULL) {
+	ns = node->data;
+	ns->depth = depth;
+    } else {
+	const size_t len = strlen(netgr);
+	char *cp;
+
+	if ((ns = malloc(sizeof(*ns) + len + 1)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    goto done;
+	}
+	cp = (char *)(ns + 1);
+	memcpy(cp, netgr, len + 1);
+	ns->name = cp;
+	ns->depth = depth;
+	if (rbinsert(seen, ns, NULL) != 0) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    free(ns);
+	    goto done;
+	}
     }
 
     LDAP_FOREACH(entry, ld, result) {
@@ -288,7 +293,7 @@ sudo_ldap_innetgr_int(void *v, const char *netgr, const char *host,
     STAILQ_FOREACH(base, &ldap_conf.netgroup_base, entries) {
 	if ((seen = rbcreate(netgroup_seen_compare)) == NULL) {
 	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	    break;
+	    continue;
 	}
 	ret = sudo_ldap_innetgr_base(ld, base->val, tvp, netgr, host,
 	    user, domain, seen, 0);
