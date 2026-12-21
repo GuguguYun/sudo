@@ -36,6 +36,7 @@
 #include <sudoers.h>
 #include <sudo_ldap.h>
 #include <sudo_ldap_conf.h>
+#include <redblack.h>
 
 /*
  * Compare str to netgroup string ngstr of length nglen where str is a
@@ -126,34 +127,74 @@ sudo_ldap_match_netgroup(const char *triple, const char *host,
 }
 
 #define MAX_NETGROUP_DEPTH 128
-struct netgroups_seen {
-    const char *groups[MAX_NETGROUP_DEPTH];
-    size_t len;
+
+/* A netgroup already searched and the nesting depth it was searched at. */
+struct netgroup_seen {
+    const char *name;
+    unsigned int depth;
 };
+
+static int
+netgroup_seen_compare(const void *v1, const void *v2)
+{
+    const struct netgroup_seen *ns1 = v1;
+    const struct netgroup_seen *ns2 = v2;
+    return strcmp(ns1->name, ns2->name);
+}
 
 static int
 sudo_ldap_innetgr_base(LDAP *ld, const char *base,
     struct timeval *timeout, const char *netgr, const char *host,
-    const char *user, const char *domain, struct netgroups_seen *seen)
+    const char *user, const char *domain, struct rbtree *seen,
+    unsigned int depth)
 {
     char *escaped_netgr = NULL, *filt = NULL;
     LDAPMessage *entry, *result = NULL;
+    struct netgroup_seen key, *ns;
+    struct rbnode *node;
     int rc, ret = 0;
-    size_t n;
     debug_decl(sudo_ldap_innetgr_base, SUDOERS_DEBUG_LDAP);
 
-    /* Cycle detection. */
-    for (n = 0; n < seen->len; n++) {
-	if (strcmp(netgr, seen->groups[n]) == 0) {
-	    DPRINTF1("%s: cycle in netgroups", netgr);
-	    goto done;
-	}
-    }
-    if (seen->len + 1 > MAX_NETGROUP_DEPTH) {
+    if (depth >= MAX_NETGROUP_DEPTH) {
 	DPRINTF1("%s: too many nested netgroups", netgr);
 	goto done;
     }
-    seen->groups[seen->len++] = netgr;
+
+    /*
+     * A netgroup that has already been searched did not match (or we
+     * would have stopped), so there is no need to search it again.
+     * This also breaks cycles.  Without it, netgroups that share
+     * members are searched once for every path that leads to them.
+     * The exception is a netgroup now reached by a shorter path,
+     * where the depth limit may have cut off some of its members.
+     */
+    key.name = netgr;
+    node = rbfind(seen, &key);
+    if (node != NULL) {
+	ns = node->data;
+	if (ns->depth <= depth) {
+	    DPRINTF2("%s: netgroup already searched", netgr);
+	    goto done;
+	}
+	ns->depth = depth;
+    } else {
+	const size_t len = strlen(netgr);
+	char *cp;
+
+	if ((ns = malloc(sizeof(*ns) + len + 1)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    goto done;
+	}
+	cp = (char *)(ns + 1);
+	memcpy(cp, netgr, len + 1);
+	ns->name = cp;
+	ns->depth = depth;
+	if (rbinsert(seen, ns, NULL) != 0) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    free(ns);
+	    goto done;
+	}
+    }
 
     /* Escape the netgroup name per RFC 4515. */
     if ((escaped_netgr = sudo_ldap_value_dup(netgr)) == NULL)
@@ -207,11 +248,8 @@ sudo_ldap_innetgr_base(LDAP *ld, const char *base,
 	} else {
 	    for (p = bv; *p != NULL && !ret; p++) {
 		const char *val = (*p)->bv_val;
-		const size_t saved_len = seen->len;
 		ret = sudo_ldap_innetgr_base(ld, base, timeout, val, host,
-		    user, domain, seen);
-		/* Restore seen state to avoid use-after-free. */
-		seen->len = saved_len;
+		    user, domain, seen, depth + 1);
 	    }
 	    ldap_value_free_len(bv);
 	}
@@ -231,7 +269,7 @@ sudo_ldap_innetgr_int(void *v, const char *netgr, const char *host,
     LDAP *ld = v;
     struct timeval tv, *tvp = NULL;
     struct ldap_config_str *base;
-    struct netgroups_seen seen;
+    struct rbtree *seen;
     int ret = 0;
     debug_decl(sudo_ldap_innetgr, SUDOERS_DEBUG_LDAP);
 
@@ -248,9 +286,13 @@ sudo_ldap_innetgr_int(void *v, const char *netgr, const char *host,
 
     /* Perform an LDAP query for nisNetgroup. */
     STAILQ_FOREACH(base, &ldap_conf.netgroup_base, entries) {
-	seen.len = 0;
+	if ((seen = rbcreate(netgroup_seen_compare)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    break;
+	}
 	ret = sudo_ldap_innetgr_base(ld, base->val, tvp, netgr, host,
-	    user, domain, &seen);
+	    user, domain, seen, 0);
+	rbdestroy(seen, free);
 	if (ret != 0)
 	    break;
     }
